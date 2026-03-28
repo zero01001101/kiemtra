@@ -1,0 +1,936 @@
+import { APP_CONFIG } from './config.js';
+import { MCQ_BANK, TRUE_FALSE_BANK, SHORT_BANK } from './question-bank.js';
+
+const LETTERS = ['A', 'B', 'C', 'D'];
+const ACTIVE_EXAM_KEY = APP_CONFIG.storageKeys.activeExam;
+const EXAM_HISTORY_KEY = APP_CONFIG.storageKeys.examHistory;
+const LAST_COMPLETED_KEY = APP_CONFIG.storageKeys.lastCompletedExam;
+
+const els = {
+  startSection: document.getElementById('start-section'),
+  examSection: document.getElementById('exam-section'),
+  resultSection: document.getElementById('result-section'),
+  studentForm: document.getElementById('student-form'),
+  studentName: document.getElementById('student-name'),
+  studentClass: document.getElementById('student-class'),
+  durationLabel: document.getElementById('duration-label'),
+  matrixSummary: document.getElementById('matrix-summary'),
+  resumeCard: document.getElementById('resume-card'),
+  resumeText: document.getElementById('resume-text'),
+  resumeBtn: document.getElementById('resume-btn'),
+  discardBtn: document.getElementById('discard-btn'),
+  startNewBtn: document.getElementById('start-new-btn'),
+  studentInfo: document.getElementById('student-info'),
+  timer: document.getElementById('timer'),
+  exitCounter: document.getElementById('exit-counter'),
+  progressLabel: document.getElementById('progress-label'),
+  progressBar: document.getElementById('progress-bar'),
+  submitBtn: document.getElementById('submit-btn'),
+  saveNoteBtn: document.getElementById('save-note-btn'),
+  questionContainer: document.getElementById('question-container'),
+  resultSummary: document.getElementById('result-summary'),
+  resultDetails: document.getElementById('result-details'),
+  newExamAfterResult: document.getElementById('new-exam-after-result'),
+  backHomeBtn: document.getElementById('back-home-btn'),
+  toast: document.getElementById('toast')
+};
+
+let currentExam = null;
+let timerHandle = null;
+let toastHandle = null;
+let pendingExitToast = false;
+
+init();
+
+function init() {
+  document.title = APP_CONFIG.appName;
+  els.durationLabel.textContent = `${APP_CONFIG.durationMinutes} phút`;
+  renderMatrixSummary();
+  bindEvents();
+  hydrateFromLocalStorage();
+  renderHome();
+}
+
+function bindEvents() {
+  els.studentForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    startNewExam();
+  });
+
+  els.startNewBtn.addEventListener('click', () => startNewExam());
+  els.resumeBtn.addEventListener('click', resumeExam);
+  els.discardBtn.addEventListener('click', () => startNewExam({ replaceActive: true }));
+  els.submitBtn.addEventListener('click', () => {
+    if (!currentExam) return;
+    const ok = window.confirm('Bạn chắc chắn muốn nộp bài? Sau khi nộp sẽ hiện điểm và lời giải chi tiết.');
+    if (ok) submitExam('manual');
+  });
+
+  els.newExamAfterResult.addEventListener('click', () => {
+    renderHome();
+    startNewExam();
+  });
+
+  els.backHomeBtn.addEventListener('click', () => {
+    renderHome();
+  });
+
+  els.questionContainer.addEventListener('change', handleQuestionInput);
+  els.questionContainer.addEventListener('input', handleQuestionInput);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      registerExitAttempt();
+      pendingExitToast = true;
+    } else if (pendingExitToast) {
+      pendingExitToast = false;
+      showToast('Đã ghi nhận 1 lần rời khỏi bài làm. Kết quả cuối sẽ hiển thị tổng số lần thoát.');
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    saveActiveExam();
+  });
+}
+
+function hydrateFromLocalStorage() {
+  const active = readStorage(ACTIVE_EXAM_KEY, null);
+  if (active?.student) {
+    els.studentName.value = active.student.name || '';
+    els.studentClass.value = active.student.className || '';
+  } else {
+    const lastCompleted = readStorage(LAST_COMPLETED_KEY, null);
+    if (lastCompleted?.student) {
+      els.studentName.value = lastCompleted.student.name || '';
+      els.studentClass.value = lastCompleted.student.className || '';
+    }
+  }
+
+  if (active && active.submitted !== true) {
+    currentExam = normalizeLoadedExam(active);
+    const remaining = getRemainingSeconds(currentExam);
+    const student = currentExam.student || {};
+    els.resumeText.textContent = `${student.name || 'Học sinh'} - ${student.className || 'Chưa có lớp'} | còn ${formatDuration(remaining)} | số lần thoát đã ghi nhận: ${currentExam.exitCount || 0}.`;
+    els.resumeCard.classList.remove('hidden');
+  } else {
+    els.resumeCard.classList.add('hidden');
+  }
+}
+
+function renderHome() {
+  stopTimer();
+  els.startSection.classList.remove('hidden');
+  els.examSection.classList.add('hidden');
+  els.resultSection.classList.add('hidden');
+  hydrateFromLocalStorage();
+}
+
+function renderMatrixSummary() {
+  els.matrixSummary.innerHTML = APP_CONFIG.matrixSummary.map((item) => `
+    <div class="matrix-item">
+      <div>
+        <strong>${escapeHtml(item.type)}</strong>
+        <div class="muted">${escapeHtml(item.note || 'Theo blueprint sinh đề')}</div>
+      </div>
+      <div class="matrix-meta">
+        <div>${item.count} mục</div>
+        <div>${item.score.toFixed(1)} điểm</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function startNewExam({ replaceActive = false } = {}) {
+  const student = getStudentInput();
+  if (!student) return;
+
+  const existing = readStorage(ACTIVE_EXAM_KEY, null);
+  if (existing && existing.submitted !== true && !replaceActive) {
+    const ok = window.confirm('Đang có một bài làm dở. Tạo đề mới sẽ ghi đè bài đang làm. Bạn vẫn muốn tiếp tục?');
+    if (!ok) return;
+  }
+
+  const previous = readStorage(LAST_COMPLETED_KEY, null);
+  const history = readStorage(EXAM_HISTORY_KEY, []);
+  const excludeIds = new Set(previous?.questionIds || []);
+
+  const generated = generateExamSet(excludeIds, history);
+  if (!generated) {
+    showToast('Không tạo được đề mới với cấu hình hiện tại.');
+    return;
+  }
+
+  currentExam = {
+    examId: getExamId(),
+    createdAt: Date.now(),
+    startedAt: Date.now(),
+    deadlineAt: Date.now() + APP_CONFIG.durationMinutes * 60 * 1000,
+    student,
+    exitCount: 0,
+    signature: generated.signature,
+    questionIds: generated.questionIds,
+    sections: generated.sections,
+    answers: createEmptyAnswers(generated.sections),
+    submitted: false,
+    lastSavedAt: Date.now()
+  };
+
+  saveActiveExam();
+  renderExam();
+  showToast('Đã tạo đề mới. Bài làm sẽ tự động lưu trong trình duyệt này.');
+}
+
+function resumeExam() {
+  if (!currentExam) {
+    hydrateFromLocalStorage();
+  }
+  if (!currentExam) {
+    showToast('Không tìm thấy bài làm dở để tiếp tục.');
+    return;
+  }
+  renderExam();
+}
+
+function renderExam() {
+  if (!currentExam) return;
+
+  els.startSection.classList.add('hidden');
+  els.resultSection.classList.add('hidden');
+  els.examSection.classList.remove('hidden');
+  els.studentInfo.textContent = `${currentExam.student.name} - ${currentExam.student.className}`;
+  els.exitCounter.textContent = String(currentExam.exitCount || 0);
+  renderQuestionSections();
+  updateProgressUI();
+  updateSaveNote();
+  startTimer();
+
+  if (getRemainingSeconds(currentExam) <= 0) {
+    submitExam('timeout');
+  }
+}
+
+function renderQuestionSections() {
+  if (!currentExam) return;
+  let counter = 1;
+
+  const mcqHtml = currentExam.sections.mcq.map((question) => {
+    const html = renderMcqQuestion(question, counter);
+    counter += 1;
+    return html;
+  }).join('');
+
+  const tfHtml = currentExam.sections.trueFalse.map((question) => {
+    const html = renderTrueFalseQuestion(question, counter);
+    counter += 1;
+    return html;
+  }).join('');
+
+  const shortHtml = currentExam.sections.short.map((question) => {
+    const html = renderShortQuestion(question, counter);
+    counter += 1;
+    return html;
+  }).join('');
+
+  els.questionContainer.innerHTML = `
+    <div class="section-card">
+      <h3>Phần I. Nhiều lựa chọn</h3>
+      <p>18 câu, mỗi câu đúng được 0,25 điểm.</p>
+    </div>
+    ${mcqHtml}
+    <div class="section-card">
+      <h3>Phần II. Đúng / Sai</h3>
+      <p>4 câu, mỗi ý đúng được 0,25 điểm.</p>
+    </div>
+    ${tfHtml}
+    <div class="section-card">
+      <h3>Phần III. Trả lời ngắn</h3>
+      <p>6 câu, mỗi câu đúng được 0,25 điểm.</p>
+    </div>
+    ${shortHtml}
+  `;
+}
+
+function renderMcqQuestion(question, number) {
+  const selected = currentExam.answers[question.id];
+  return `
+    <article class="question-card">
+      <div class="question-head">
+        <div>
+          <div class="muted">Câu ${number}</div>
+          <h3 class="question-title">${escapeHtml(question.prompt)}</h3>
+        </div>
+        <div class="question-meta">
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.topicLabels[question.topic])}</span>
+          <span class="mini-badge">${escapeHtml(question.subtopic)}</span>
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.levelLabels[question.level])}</span>
+        </div>
+      </div>
+      <div class="option-list">
+        ${question.options.map((option, index) => `
+          <div class="option-item">
+            <input
+              type="radio"
+              id="${question.id}_${index}"
+              name="${question.id}"
+              value="${index}"
+              data-type="mcq"
+              data-qid="${question.id}"
+              ${selected === index ? 'checked' : ''}
+            />
+            <label for="${question.id}_${index}">
+              <span class="option-letter">${LETTERS[index]}</span>
+            </label>
+            <label for="${question.id}_${index}">${escapeHtml(option)}</label>
+          </div>
+        `).join('')}
+      </div>
+    </article>
+  `;
+}
+
+function renderTrueFalseQuestion(question, number) {
+  const answers = currentExam.answers[question.id] || Array(question.statements.length).fill(null);
+  return `
+    <article class="question-card">
+      <div class="question-head">
+        <div>
+          <div class="muted">Câu ${number}</div>
+          <h3 class="question-title">${escapeHtml(question.prompt)}</h3>
+        </div>
+        <div class="question-meta">
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.topicLabels[question.topic])}</span>
+          <span class="mini-badge">${escapeHtml(question.subtopic)}</span>
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.levelLabels[question.level])}</span>
+        </div>
+      </div>
+      <div class="tf-list">
+        ${question.statements.map((statement, index) => `
+          <div class="tf-row">
+            <div class="tf-text">
+              <div class="muted">Ý ${String.fromCharCode(97 + index)}</div>
+              <div class="tf-statement">${escapeHtml(statement.text)}</div>
+            </div>
+            <div class="tf-controls">
+              <label class="tf-choice">
+                <input
+                  type="radio"
+                  name="${question.id}_${index}"
+                  value="true"
+                  data-type="tf"
+                  data-qid="${question.id}"
+                  data-statement-index="${index}"
+                  ${answers[index] === true ? 'checked' : ''}
+                />
+                Đúng
+              </label>
+              <label class="tf-choice">
+                <input
+                  type="radio"
+                  name="${question.id}_${index}"
+                  value="false"
+                  data-type="tf"
+                  data-qid="${question.id}"
+                  data-statement-index="${index}"
+                  ${answers[index] === false ? 'checked' : ''}
+                />
+                Sai
+              </label>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </article>
+  `;
+}
+
+function renderShortQuestion(question, number) {
+  const value = currentExam.answers[question.id] || '';
+  return `
+    <article class="question-card">
+      <div class="question-head">
+        <div>
+          <div class="muted">Câu ${number}</div>
+          <h3 class="question-title">${escapeHtml(question.prompt)}</h3>
+        </div>
+        <div class="question-meta">
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.topicLabels[question.topic])}</span>
+          <span class="mini-badge">${escapeHtml(question.subtopic)}</span>
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.levelLabels[question.level])}</span>
+        </div>
+      </div>
+      <div class="short-answer">
+        <input
+          type="text"
+          class="short-input"
+          value="${escapeAttribute(value)}"
+          data-type="short"
+          data-qid="${question.id}"
+          placeholder="Nhập đáp án ngắn gọn"
+        />
+      </div>
+    </article>
+  `;
+}
+
+function handleQuestionInput(event) {
+  if (!currentExam) return;
+  const target = event.target;
+  const inputType = target.dataset.type;
+  const qid = target.dataset.qid;
+  if (!inputType || !qid) return;
+
+  if (inputType === 'mcq') {
+    currentExam.answers[qid] = Number(target.value);
+  }
+
+  if (inputType === 'tf') {
+    const statementIndex = Number(target.dataset.statementIndex);
+    const answers = Array.isArray(currentExam.answers[qid])
+      ? [...currentExam.answers[qid]]
+      : Array(4).fill(null);
+    answers[statementIndex] = target.value === 'true';
+    currentExam.answers[qid] = answers;
+  }
+
+  if (inputType === 'short') {
+    currentExam.answers[qid] = target.value;
+  }
+
+  saveActiveExam();
+  updateProgressUI();
+}
+
+function registerExitAttempt() {
+  if (!currentExam || currentExam.submitted) return;
+  currentExam.exitCount = (currentExam.exitCount || 0) + 1;
+  saveActiveExam();
+  els.exitCounter.textContent = String(currentExam.exitCount);
+}
+
+function updateProgressUI() {
+  if (!currentExam) return;
+  const answered = countAnsweredUnits(currentExam);
+  const total = APP_CONFIG.totalUnits;
+  els.progressLabel.textContent = `${answered} / ${total}`;
+  els.progressBar.style.width = `${(answered / total) * 100}%`;
+}
+
+function countAnsweredUnits(exam) {
+  let count = 0;
+
+  exam.sections.mcq.forEach((question) => {
+    if (Number.isInteger(exam.answers[question.id])) count += 1;
+  });
+
+  exam.sections.trueFalse.forEach((question) => {
+    const answers = exam.answers[question.id] || [];
+    answers.forEach((value) => {
+      if (typeof value === 'boolean') count += 1;
+    });
+  });
+
+  exam.sections.short.forEach((question) => {
+    const value = exam.answers[question.id];
+    if (typeof value === 'string' && value.trim()) count += 1;
+  });
+
+  return count;
+}
+
+function startTimer() {
+  stopTimer();
+  updateTimerUI();
+  timerHandle = window.setInterval(updateTimerUI, 500);
+}
+
+function stopTimer() {
+  if (timerHandle) {
+    window.clearInterval(timerHandle);
+    timerHandle = null;
+  }
+}
+
+function updateTimerUI() {
+  if (!currentExam) return;
+  const remaining = getRemainingSeconds(currentExam);
+  els.timer.textContent = formatDuration(remaining);
+
+  if (remaining <= 60) {
+    els.timer.closest('.pill-time')?.style.setProperty('border-color', 'rgba(239, 68, 68, 0.4)');
+    els.timer.closest('.pill-time')?.style.setProperty('color', '#ffe0e0');
+  }
+
+  if (remaining <= 0) {
+    submitExam('timeout');
+  }
+}
+
+function submitExam(reason = 'manual') {
+  if (!currentExam || currentExam.submitted) return;
+
+  currentExam.submitted = true;
+  saveActiveExam();
+  stopTimer();
+
+  const report = evaluateExam(currentExam, reason);
+  persistCompletedExam(report);
+  localStorage.removeItem(ACTIVE_EXAM_KEY);
+  currentExam = null;
+  renderResult(report);
+
+  if (reason === 'timeout') {
+    showToast('Hết thời gian làm bài. Hệ thống đã tự động nộp bài.');
+  }
+}
+
+function evaluateExam(exam, reason) {
+  let unitsCorrect = 0;
+  let numbering = 1;
+
+  const mcqResults = exam.sections.mcq.map((question) => {
+    const userAnswer = exam.answers[question.id];
+    const isCorrect = userAnswer === question.answer;
+    if (isCorrect) unitsCorrect += 1;
+    const result = {
+      number: numbering++,
+      type: 'mcq',
+      question,
+      userAnswer,
+      correctAnswer: question.answer,
+      isCorrect
+    };
+    return result;
+  });
+
+  const tfResults = exam.sections.trueFalse.map((question) => {
+    const answers = exam.answers[question.id] || [];
+    const statementResults = question.statements.map((statement, index) => {
+      const userAnswer = answers[index];
+      const isCorrect = typeof userAnswer === 'boolean' && userAnswer === statement.answer;
+      if (isCorrect) unitsCorrect += 1;
+      return {
+        label: String.fromCharCode(97 + index),
+        text: statement.text,
+        userAnswer,
+        correctAnswer: statement.answer,
+        isCorrect,
+        explanation: statement.explanation
+      };
+    });
+
+    return {
+      number: numbering++,
+      type: 'tf',
+      question,
+      statementResults,
+      correctCount: statementResults.filter((item) => item.isCorrect).length
+    };
+  });
+
+  const shortResults = exam.sections.short.map((question) => {
+    const userAnswer = exam.answers[question.id] || '';
+    const isCorrect = checkShortAnswer(question, userAnswer);
+    if (isCorrect) unitsCorrect += 1;
+    return {
+      number: numbering++,
+      type: 'short',
+      question,
+      userAnswer,
+      isCorrect,
+      sampleAnswer: question.sampleAnswer
+    };
+  });
+
+  const score = unitsCorrect * APP_CONFIG.scorePerUnit;
+  const remaining = Math.max(0, getRemainingSeconds(exam));
+  const timeUsedSeconds = APP_CONFIG.durationMinutes * 60 - remaining;
+
+  return {
+    examId: exam.examId,
+    student: exam.student,
+    score,
+    unitsCorrect,
+    totalUnits: APP_CONFIG.totalUnits,
+    totalScore: APP_CONFIG.totalScore,
+    percentage: (score / APP_CONFIG.totalScore) * 100,
+    exitCount: exam.exitCount || 0,
+    submittedAt: Date.now(),
+    submitReason: reason,
+    timeUsedSeconds,
+    questionIds: exam.questionIds,
+    signature: exam.signature,
+    sections: {
+      mcq: mcqResults,
+      trueFalse: tfResults,
+      short: shortResults
+    }
+  };
+}
+
+function renderResult(report) {
+  els.startSection.classList.add('hidden');
+  els.examSection.classList.add('hidden');
+  els.resultSection.classList.remove('hidden');
+
+  els.studentName.value = report.student.name || '';
+  els.studentClass.value = report.student.className || '';
+
+  els.resultSummary.innerHTML = `
+    <div class="summary-grid">
+      <div>
+        <span class="badge badge-primary">Kết quả bài làm</span>
+        <h2>${escapeHtml(report.student.name)} - ${escapeHtml(report.student.className)}</h2>
+        <p class="muted">
+          ${report.submitReason === 'timeout' ? 'Bài được nộp tự động do hết thời gian.' : 'Bài đã được nộp thành công.'}
+        </p>
+        <div class="summary-stats">
+          <div class="summary-stat">
+            <strong>${report.unitsCorrect} / ${report.totalUnits}</strong>
+            <span>Số ý đúng</span>
+          </div>
+          <div class="summary-stat">
+            <strong>${report.exitCount}</strong>
+            <span>Số lần thoát khỏi bài làm</span>
+          </div>
+          <div class="summary-stat">
+            <strong>${formatDuration(report.timeUsedSeconds)}</strong>
+            <span>Thời gian đã dùng</span>
+          </div>
+          <div class="summary-stat">
+            <strong>${report.percentage.toFixed(0)}%</strong>
+            <span>Tỉ lệ hoàn thành đúng</span>
+          </div>
+        </div>
+      </div>
+      <div class="score-box">
+        <div>
+          <div class="muted">Điểm theo thang 10</div>
+          <strong>${report.score.toFixed(2)}</strong>
+        </div>
+      </div>
+    </div>
+  `;
+
+  els.resultDetails.innerHTML = [
+    renderResultSectionTitle('Phần I. Nhiều lựa chọn'),
+    ...report.sections.mcq.map(renderMcqResult),
+    renderResultSectionTitle('Phần II. Đúng / Sai'),
+    ...report.sections.trueFalse.map(renderTrueFalseResult),
+    renderResultSectionTitle('Phần III. Trả lời ngắn'),
+    ...report.sections.short.map(renderShortResult)
+  ].join('');
+
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function renderResultSectionTitle(title) {
+  return `
+    <div class="section-card">
+      <h3>${escapeHtml(title)}</h3>
+    </div>
+  `;
+}
+
+function renderMcqResult(item) {
+  const resultClass = item.isCorrect ? 'result-correct' : 'result-wrong';
+  return `
+    <article class="result-card ${resultClass}">
+      <div class="result-header">
+        <div>
+          <div class="muted">Câu ${item.number}</div>
+          <h3 class="question-title">${escapeHtml(item.question.prompt)}</h3>
+        </div>
+        <div class="question-meta">
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.topicLabels[item.question.topic])}</span>
+        </div>
+      </div>
+      <div class="answer-row">
+        <div><strong>Bạn chọn:</strong> ${formatMcqAnswer(item.userAnswer, item.question.options)}</div>
+        <div><strong>Đáp án đúng:</strong> ${formatMcqAnswer(item.correctAnswer, item.question.options)}</div>
+        <div><strong>Lời giải:</strong> ${escapeHtml(item.question.explanation)}</div>
+      </div>
+    </article>
+  `;
+}
+
+function renderTrueFalseResult(item) {
+  const resultClass = item.correctCount === item.statementResults.length ? 'result-correct' : 'result-wrong';
+  return `
+    <article class="result-card ${resultClass}">
+      <div class="result-header">
+        <div>
+          <div class="muted">Câu ${item.number}</div>
+          <h3 class="question-title">${escapeHtml(item.question.prompt)}</h3>
+        </div>
+        <div class="question-meta">
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.topicLabels[item.question.topic])}</span>
+          <span class="mini-badge">Đúng ${item.correctCount} / ${item.statementResults.length} ý</span>
+        </div>
+      </div>
+      ${item.statementResults.map((statement) => `
+        <div class="answer-row ${statement.isCorrect ? 'result-correct' : 'result-wrong'}">
+          <div><strong>Ý ${statement.label}:</strong> ${escapeHtml(statement.text)}</div>
+          <div><strong>Bạn chọn:</strong> ${formatBooleanAnswer(statement.userAnswer)}</div>
+          <div><strong>Đáp án đúng:</strong> ${statement.correctAnswer ? 'Đúng' : 'Sai'}</div>
+          <div><strong>Giải thích:</strong> ${escapeHtml(statement.explanation)}</div>
+        </div>
+      `).join('')}
+    </article>
+  `;
+}
+
+function renderShortResult(item) {
+  const resultClass = item.isCorrect ? 'result-correct' : 'result-wrong';
+  return `
+    <article class="result-card ${resultClass}">
+      <div class="result-header">
+        <div>
+          <div class="muted">Câu ${item.number}</div>
+          <h3 class="question-title">${escapeHtml(item.question.prompt)}</h3>
+        </div>
+        <div class="question-meta">
+          <span class="mini-badge">${escapeHtml(APP_CONFIG.topicLabels[item.question.topic])}</span>
+        </div>
+      </div>
+      <div class="answer-row">
+        <div><strong>Bạn trả lời:</strong> ${item.userAnswer?.trim() ? escapeHtml(item.userAnswer) : 'Chưa trả lời'}</div>
+        <div><strong>Đáp án tham khảo:</strong> ${escapeHtml(item.sampleAnswer)}</div>
+        <div><strong>Lời giải:</strong> ${escapeHtml(item.question.explanation)}</div>
+      </div>
+    </article>
+  `;
+}
+
+function persistCompletedExam(report) {
+  const history = readStorage(EXAM_HISTORY_KEY, []);
+  const nextHistory = [report.signature, ...history.filter((item) => item !== report.signature)].slice(0, 30);
+  writeStorage(EXAM_HISTORY_KEY, nextHistory);
+  writeStorage(LAST_COMPLETED_KEY, {
+    examId: report.examId,
+    student: report.student,
+    score: report.score,
+    submittedAt: report.submittedAt,
+    signature: report.signature,
+    questionIds: report.questionIds
+  });
+}
+
+function generateExamSet(excludeIds, historySignatures) {
+  let attempt = 0;
+  while (attempt < 150) {
+    attempt += 1;
+    const sections = {
+      mcq: [],
+      trueFalse: [],
+      short: []
+    };
+
+    for (const rule of APP_CONFIG.blueprint.mcq) {
+      const picks = pickByTopic(MCQ_BANK, rule.topic, rule.count, excludeIds);
+      if (picks.length < rule.count) return null;
+      sections.mcq.push(...picks);
+    }
+
+    for (const rule of APP_CONFIG.blueprint.trueFalse) {
+      const picks = pickByTopic(TRUE_FALSE_BANK, rule.topic, rule.count, excludeIds);
+      if (picks.length < rule.count) return null;
+      sections.trueFalse.push(...picks);
+    }
+
+    for (const rule of APP_CONFIG.blueprint.short) {
+      const picks = pickByTopic(SHORT_BANK, rule.topic, rule.count, excludeIds);
+      if (picks.length < rule.count) return null;
+      sections.short.push(...picks);
+    }
+
+    sections.mcq = shuffle(sections.mcq);
+    sections.trueFalse = shuffle(sections.trueFalse);
+    sections.short = shuffle(sections.short);
+
+    const questionIds = [...sections.mcq, ...sections.trueFalse, ...sections.short].map((item) => item.id);
+    const uniqueCount = new Set(questionIds).size;
+    if (uniqueCount !== questionIds.length) continue;
+
+    const signature = [...questionIds].sort().join('|');
+    if (!historySignatures.includes(signature)) {
+      return { sections, signature, questionIds };
+    }
+  }
+
+  const fallbackSections = {
+    mcq: APP_CONFIG.blueprint.mcq.flatMap((rule) => pickByTopic(MCQ_BANK, rule.topic, rule.count, new Set())),
+    trueFalse: APP_CONFIG.blueprint.trueFalse.flatMap((rule) => pickByTopic(TRUE_FALSE_BANK, rule.topic, rule.count, new Set())),
+    short: APP_CONFIG.blueprint.short.flatMap((rule) => pickByTopic(SHORT_BANK, rule.topic, rule.count, new Set()))
+  };
+  const fallbackIds = [...fallbackSections.mcq, ...fallbackSections.trueFalse, ...fallbackSections.short].map((item) => item.id);
+  return {
+    sections: fallbackSections,
+    signature: [...fallbackIds].sort().join('|'),
+    questionIds: fallbackIds
+  };
+}
+
+function pickByTopic(pool, topic, count, excludeIds) {
+  const available = shuffle(pool.filter((item) => item.topic === topic && !excludeIds.has(item.id)));
+  if (available.length >= count) {
+    return available.slice(0, count);
+  }
+
+  const relaxed = shuffle(pool.filter((item) => item.topic === topic));
+  return relaxed.slice(0, count);
+}
+
+function createEmptyAnswers(sections) {
+  const answers = {};
+  sections.mcq.forEach((question) => {
+    answers[question.id] = null;
+  });
+  sections.trueFalse.forEach((question) => {
+    answers[question.id] = Array(question.statements.length).fill(null);
+  });
+  sections.short.forEach((question) => {
+    answers[question.id] = '';
+  });
+  return answers;
+}
+
+function normalizeLoadedExam(exam) {
+  return {
+    ...exam,
+    exitCount: exam.exitCount || 0,
+    answers: exam.answers || createEmptyAnswers(exam.sections),
+    sections: exam.sections || { mcq: [], trueFalse: [], short: [] },
+    questionIds: exam.questionIds || []
+  };
+}
+
+function saveActiveExam() {
+  if (!currentExam || currentExam.submitted) return;
+  currentExam.lastSavedAt = Date.now();
+  writeStorage(ACTIVE_EXAM_KEY, currentExam);
+  updateSaveNote();
+}
+
+function updateSaveNote() {
+  if (!currentExam) return;
+  const time = new Date(currentExam.lastSavedAt || Date.now()).toLocaleTimeString('vi-VN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  });
+  els.saveNoteBtn.textContent = `Đã tự động lưu lúc ${time}`;
+  els.saveNoteBtn.disabled = true;
+}
+
+function getStudentInput() {
+  const name = els.studentName.value.trim();
+  const className = els.studentClass.value.trim();
+
+  if (!name || !className) {
+    showToast('Bạn cần nhập đầy đủ họ tên và lớp trước khi làm bài.');
+    return null;
+  }
+
+  return { name, className };
+}
+
+function getRemainingSeconds(exam) {
+  return Math.max(0, Math.ceil((exam.deadlineAt - Date.now()) / 1000));
+}
+
+function formatDuration(totalSeconds) {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function checkShortAnswer(question, userAnswer) {
+  if (question.answerType === 'number') {
+    const parsed = Number(String(userAnswer).replace(',', '.').trim());
+    if (Number.isNaN(parsed)) return false;
+    return question.acceptedAnswers.some((answer) => Math.abs(parsed - Number(answer)) <= (question.tolerance ?? 0));
+  }
+
+  const normalizedUser = normalizeText(userAnswer);
+  return question.acceptedAnswers.some((answer) => normalizeText(String(answer)) === normalizedUser);
+}
+
+function normalizeText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatMcqAnswer(answerIndex, options) {
+  if (!Number.isInteger(answerIndex)) return 'Chưa trả lời';
+  const option = options[answerIndex];
+  return `${LETTERS[answerIndex]}. ${escapeHtml(option)}`;
+}
+
+function formatBooleanAnswer(value) {
+  if (typeof value !== 'boolean') return 'Chưa trả lời';
+  return value ? 'Đúng' : 'Sai';
+}
+
+function getExamId() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `exam_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function shuffle(items) {
+  const array = [...items];
+  for (let i = array.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [array[i], array[j]] = [array[j], array[i]];
+  }
+  return array;
+}
+
+function readStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    showToast('Không thể lưu dữ liệu vào trình duyệt.');
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function escapeAttribute(value) {
+  return escapeHtml(value).replace(/`/g, '&#096;');
+}
+
+function showToast(message) {
+  els.toast.textContent = message;
+  els.toast.classList.remove('hidden');
+  if (toastHandle) window.clearTimeout(toastHandle);
+  toastHandle = window.setTimeout(() => {
+    els.toast.classList.add('hidden');
+  }, 3200);
+}

@@ -1,0 +1,75 @@
+# Hóa 10 - Frontend tạo đề theo ma trận
+
+Đây là project frontend tĩnh, không cần build, có thể up thẳng lên GitHub và chạy bằng GitHub Pages.
+
+## Có gì trong project
+
+- Sinh đề Hóa 10 theo ma trận khảo sát bạn yêu cầu.
+- Cấu trúc đề:
+  - 18 câu nhiều lựa chọn = 4.5 điểm
+  - 4 câu đúng/sai, mỗi câu 4 ý = 4.0 điểm
+  - 6 câu trả lời ngắn = 1.5 điểm
+- Tổng 40 ý chấm × 0.25 = thang điểm 10.
+- Nhập họ tên học sinh và lớp trước khi làm bài.
+- Giới hạn thời gian làm bài: 45 phút.
+- Tự động lưu bài đang làm bằng `localStorage`.
+- Khi rời tab / out khỏi bài làm, hệ thống ghi nhận số lần thoát.
+- Khi nộp bài sẽ hiện:
+  - tên học sinh
+  - lớp
+  - điểm theo thang 10
+  - số lần thoát ra ngoài
+  - lời giải chi tiết từng câu
+- Cơ chế tạo đề ưu tiên **không trùng với đề vừa làm xong** và tránh lặp lại nguyên xi đề cũ trong lịch sử local khi còn đủ ngân hàng câu hỏi.
+
+## Cấu trúc thư mục
+
+```text
+chem10-frontend-gh/
+├── index.html
+├── styles.css
+├── README.md
+└── js/
+    ├── app.js
+    ├── config.js
+    └── question-bank.js
+```
+
+## Chạy local
+
+Bạn có thể mở bằng một static server đơn giản.
+
+Ví dụ dùng VS Code + Live Server, hoặc chạy:
+
+```bash
+python -m http.server 5500
+```
+
+Sau đó vào trình duyệt và mở cổng tương ứng.
+
+## Up lên GitHub Pages
+
+1. Tạo repository mới trên GitHub.
+2. Upload toàn bộ file trong thư mục này lên repo.
+3. Vào `Settings` → `Pages`.
+4. Chọn branch chứa source, thường là `main`.
+5. Chọn thư mục `/root`.
+6. Save.
+7. GitHub Pages sẽ cấp link public cho project.
+
+## Ghi chú kỹ thuật
+
+- Dữ liệu đề nằm trong `js/question-bank.js`.
+- Ma trận và blueprint sinh đề nằm trong `js/config.js`.
+- Logic sinh đề, đếm giờ, chấm điểm, đếm số lần thoát tab, lưu tiến trình nằm trong `js/app.js`.
+- Ứng dụng dùng `localStorage`, nên nếu xóa dữ liệu trình duyệt thì lịch sử bài làm và bài đang làm dở cũng bị xóa.
+
+## Hướng mở rộng
+
+Bạn có thể nâng cấp thêm:
+
+- thêm đăng nhập bằng mã học sinh
+- thêm xuất kết quả ra PDF
+- thêm nhiều câu hỏi hơn vào ngân hàng đề
+- thêm chế độ giáo viên nhập đề riêng qua file JSON
+- khóa copy / paste nếu muốn siết bài kiểm tra chặt hơn
